@@ -505,9 +505,9 @@ class VoiceSession {
     logDiagnostic("Stage A: STT", `[${turnId}] Audio captured (${blob.size} bytes, ${blob.type}), uploading to /api/transcribe`);
 
     this.timer = window.setTimeout(() => {
-      logDiagnostic("Stage A: STT", `[${turnId}] Transcription timed out after 16s watchdog`);
+      logDiagnostic("Stage A: STT", `[${turnId}] Transcription timed out after 27s watchdog`);
       this.fail("Transcription timed out. Please retry.", "transcribe_timeout", "transcription_error");
-    }, 16000);
+    }, 27000);
 
     try {
       const res = await fetch("/api/transcribe", {
