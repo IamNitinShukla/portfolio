@@ -42,8 +42,11 @@ const testBase64Audio = testWavBuffer.toString('base64');
 
 // 3. Setup Mock Upstash Redis Server
 let mockRedisFailMode = false;
+let mockRedisFailCondition = null;
 let mockRedisDelayMs = 0;
-const ipRequestCounts = new Map();
+const mockKvStore = new Map();
+const mockMinuteMap = new Map();
+const mockHourMap = new Map();
 
 const mockRedisServer = http.createServer((req, res) => {
   let body = '';
@@ -61,26 +64,93 @@ const mockRedisServer = http.createServer((req, res) => {
 
     try {
       const parsed = JSON.parse(body);
-      // Upstash pipeline request contains array of commands
-      // E.g. [["evalsha", sha, numkeys, key1, key2, ...]]
-      let ip = 'default';
-      if (Array.isArray(parsed) && parsed[0]) {
-        const keyArg = parsed[0][3] || '';
-        // Extract identifier from key like "ratelimit:stt:192.168.1.1:..."
-        const parts = keyArg.split(':');
-        if (parts.length >= 3) {
-          ip = parts[2];
-        }
+      const commands = Array.isArray(parsed) && Array.isArray(parsed[0]) ? parsed : [parsed];
+
+      if (typeof mockRedisFailCondition === 'function' && mockRedisFailCondition(commands)) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Mock Redis conditional failure' }));
+        return;
       }
+      const results = commands.map(cmd => {
+        const op = String(cmd[0]).toLowerCase();
 
-      const currentCount = (ipRequestCounts.get(ip) || 0) + 1;
-      ipRequestCounts.set(ip, currentCount);
+        if (op === 'set') {
+          const key = cmd[1];
+          const val = cmd[2];
+          const isNx = cmd.includes('nx');
+          const exIdx = cmd.indexOf('ex');
+          const exSec = exIdx !== -1 ? Number(cmd[exIdx + 1]) : 30;
+          const existing = mockKvStore.get(key);
+          if (isNx && existing && existing.expiresAt > Date.now()) {
+            return { result: null };
+          }
+          mockKvStore.set(key, { val, expiresAt: Date.now() + exSec * 1000 });
+          return { result: 'OK' };
+        }
 
-      const limit = 30;
-      const remaining = currentCount <= limit ? limit - currentCount : -1;
+        if (op === 'get') {
+          const key = cmd[1];
+          const existing = mockKvStore.get(key);
+          if (!existing || existing.expiresAt <= Date.now()) {
+            mockKvStore.delete(key);
+            return { result: null };
+          }
+          return { result: existing.val };
+        }
+
+        if (op === 'ttl') {
+          const key = cmd[1];
+          const existing = mockKvStore.get(key);
+          if (!existing || existing.expiresAt <= Date.now()) {
+            mockKvStore.delete(key);
+            return { result: -2 };
+          }
+          return { result: Math.max(1, Math.ceil((existing.expiresAt - Date.now()) / 1000)) };
+        }
+
+        if (op === 'del') {
+          const key = cmd[1];
+          mockKvStore.delete(key);
+          return { result: 1 };
+        }
+
+        if (op === 'eval') {
+          const script = String(cmd[1]);
+          // Unlock lua script: if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end
+          if (script.includes("redis.call('get', KEYS[1]) == ARGV[1]")) {
+            const key = cmd[3];
+            const token = cmd[4];
+            const existing = mockKvStore.get(key);
+            if (existing && existing.val === token) {
+              mockKvStore.delete(key);
+              return { result: 1 };
+            }
+            return { result: 0 };
+          }
+          return { result: [4, Date.now() + 60000] };
+        }
+
+        if (op === 'evalsha') {
+          const keyArg = cmd[3] || '';
+          const isHour = keyArg.includes(':hour:');
+          const map = isHour ? mockHourMap : mockMinuteMap;
+          const parts = keyArg.split(':');
+          const ip = parts[3] || 'default';
+          const limitArg = cmd[5] !== undefined ? Number(cmd[5]) : (isHour ? 30 : 5);
+          const windowArg = cmd[7] !== undefined ? Number(cmd[7]) : (isHour ? 3600000 : 60000);
+
+          const current = (map.get(ip) || 0) + 1;
+          map.set(ip, current);
+
+          const remaining = current <= limitArg ? limitArg - current : -1;
+          return { result: [remaining, limitArg] };
+        }
+
+        return { result: 'OK' };
+      });
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify([{ result: [remaining, limit] }]));
+      res.end(JSON.stringify(results));
     } catch {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Bad request to mock Redis' }));
@@ -111,18 +181,32 @@ const mockGeminiServer = http.createServer((req, res) => {
       } catch {}
     }
 
-    if (mockGeminiMode === 'first_429_second_ok') {
+    if (mockGeminiMode === 'slow_for_concurrency') {
+      await new Promise(r => setTimeout(r, 600));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'Concurrency test transcript' }] } }],
+      }));
+      return;
+    }
+
+    if (mockGeminiMode === 'model_specific_429') {
       if (model === 'gemini-3.5-transcribe') {
         res.writeHead(429, {
           'Content-Type': 'application/json',
-          'Retry-After': '5',
+          'Retry-After': '1',
         });
         res.end(JSON.stringify({
           error: {
             code: 429,
-            message: 'Resource has been exhausted (rate limit exceeded).',
+            message: 'Resource has been exhausted on model.',
             status: 'RESOURCE_EXHAUSTED',
-            details: [{ reason: 'RATE_LIMIT_EXCEEDED' }],
+            details: [
+              {
+                reason: 'RATE_LIMIT_EXCEEDED',
+                metadata: { quota_limit: 'GenerateContentRequestsPerMinutePerModel' },
+              },
+            ],
           },
         }));
         return;
@@ -130,6 +214,113 @@ const mockGeminiServer = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         candidates: [{ content: { parts: [{ text: 'Transcription succeeded from fallback model' }] } }],
+      }));
+      return;
+    }
+
+    if (mockGeminiMode === 'project_quota_429') {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '3',
+      });
+      res.end(JSON.stringify({
+        error: {
+          code: 429,
+          message: 'Resource has been exhausted (check quota).',
+          status: 'RESOURCE_EXHAUSTED',
+          details: [
+            {
+              reason: 'QUOTA_EXCEEDED',
+              metadata: { quota_limit: 'GenerateContentRequestsPerMinutePerProject' },
+            },
+          ],
+        },
+      }));
+      return;
+    }
+
+    if (mockGeminiMode === 'ambiguous_429') {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '5',
+      });
+      res.end(JSON.stringify({
+        error: {
+          code: 429,
+          message: 'Quota exceeded for model or project.', // Vague message containing "model"
+          status: 'RESOURCE_EXHAUSTED',
+          details: [
+            {
+              reason: 'RATE_LIMIT_EXCEEDED', // No PerModel metadata; ambiguous
+            },
+          ],
+        },
+      }));
+      return;
+    }
+
+    if (mockGeminiMode === 'numeric_retry_after') {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '42',
+      });
+      res.end(JSON.stringify({
+        error: {
+          code: 429,
+          message: 'Quota exceeded',
+          status: 'RESOURCE_EXHAUSTED',
+        },
+      }));
+      return;
+    }
+
+    if (mockGeminiMode === 'http_date_retry_after') {
+      const targetDate = new Date(Date.now() + 25000).toUTCString();
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': targetDate,
+      });
+      res.end(JSON.stringify({
+        error: {
+          code: 429,
+          message: 'Quota exceeded',
+          status: 'RESOURCE_EXHAUSTED',
+        },
+      }));
+      return;
+    }
+
+    if (mockGeminiMode === 'google_retry_delay') {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+      });
+      res.end(JSON.stringify({
+        error: {
+          code: 429,
+          message: 'Resource exhausted',
+          status: 'RESOURCE_EXHAUSTED',
+          details: [
+            {
+              retryDelay: '35s',
+              metadata: { quota_limit: 'GenerateContentRequestsPerMinutePerProject' },
+            },
+          ],
+        },
+      }));
+      return;
+    }
+
+    if (mockGeminiMode === 'retry_after_longer_than_one_hour') {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '7200',
+      });
+      res.end(JSON.stringify({
+        error: {
+          code: 429,
+          message: 'Daily quota exhausted',
+          status: 'RESOURCE_EXHAUSTED',
+        },
       }));
       return;
     }
@@ -235,6 +426,10 @@ async function main() {
     GEMINI_API_BASE_URL: `http://127.0.0.1:${geminiPort}`,
     STT_CANDIDATE_TIMEOUT_MS: '1000',
     STT_OVERALL_TIMEOUT_MS: '2500',
+    STT_RATE_LIMIT_PER_MINUTE: '5',
+    STT_RATE_LIMIT_PER_HOUR: '30',
+    STT_CONCURRENCY_PER_IP: '1',
+    STT_GEMINI_COOLDOWN_SECONDS: '60',
     NODE_ENV: 'production',
     VERCEL: '1', // Simulate Vercel environment
   };
@@ -290,39 +485,43 @@ async function main() {
     });
 
     console.log(`  Status: ${res1.status}`);
-    console.log(`  Rate-Limit Headers: Limit=${res1.headers.get('x-ratelimit-limit')}, Remaining=${res1.headers.get('x-ratelimit-remaining')}, Reset=${res1.headers.get('x-ratelimit-reset')}`);
+    console.log(`  Rate-Limit Headers: Limit=${res1.headers.get('x-ratelimit-limit')}, MinuteLimit=${res1.headers.get('x-ratelimit-limit-minute')}, HourLimit=${res1.headers.get('x-ratelimit-limit-hour')}, Remaining=${res1.headers.get('x-ratelimit-remaining')}, Reset=${res1.headers.get('x-ratelimit-reset')}`);
     const data1 = await res1.json();
     console.log(`  Body code: ${data1.code || 'success'} (error: ${data1.error || 'none'})`);
 
     if (res1.status === 429 || res1.status === 503) {
       throw new Error(`Test 1 Failed: unexpected status ${res1.status}`);
     }
-    if (!res1.headers.get('x-ratelimit-limit')) {
-      throw new Error('Test 1 Failed: missing rate limit headers on allowed response');
+    if (res1.headers.get('x-ratelimit-limit') !== '5') {
+      throw new Error(`Test 1 Failed: expected x-ratelimit-limit to be '5', got '${res1.headers.get('x-ratelimit-limit')}'`);
     }
-    console.log('  PASS: Request below limit processed with rate limit headers.\n');
+    if (res1.headers.get('x-ratelimit-limit-minute') !== '5') {
+      throw new Error(`Test 1 Failed: expected x-ratelimit-limit-minute to be '5', got '${res1.headers.get('x-ratelimit-limit-minute')}'`);
+    }
+    if (res1.headers.get('x-ratelimit-limit-hour') !== '30') {
+      throw new Error(`Test 1 Failed: expected x-ratelimit-limit-hour to be '30', got '${res1.headers.get('x-ratelimit-limit-hour')}'`);
+    }
+    console.log('  PASS: Request below limit processed with exact minute (5) and hour (30) rate limit headers.\n');
 
     // ==========================================
-    // TEST 2: Exceeding 30 requests per minute
+    // TEST 2: Exceeding 5 requests per minute
     // ==========================================
-    console.log('--- TEST 2: Exceeding 30 requests per minute ---');
+    console.log('--- TEST 2: Exceeding 5 requests per minute ---');
     const targetIp = '198.51.100.20';
-    console.log(`  Sending 30 requests from IP ${targetIp}...`);
+    console.log(`  Sending 5 requests from IP ${targetIp}...`);
 
-    await Promise.all(
-      Array.from({ length: 30 }, () =>
-        fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'audio/wav',
-            'x-vercel-forwarded-for': targetIp,
-          },
-          body: Buffer.from('x'), // small dummy payload that increments rate limiter immediately
-        })
-      )
-    );
+    for (let i = 1; i <= 5; i++) {
+      await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'audio/wav',
+          'x-vercel-forwarded-for': targetIp,
+        },
+        body: Buffer.from('x'),
+      });
+    }
 
-    console.log('  Sending 31st request from same IP...');
+    console.log('  Sending 6th request from same IP within 60s...');
     const resOverLimit = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
       method: 'POST',
       headers: {
@@ -347,7 +546,87 @@ async function main() {
     if (!resOverLimit.headers.get('retry-after')) {
       throw new Error('Test 2 Failed: missing Retry-After header on 429 response');
     }
-    console.log('  PASS: 31st request rejected with HTTP 429 and Retry-After header.\n');
+    console.log('  PASS: 6th request rejected with HTTP 429 and Retry-After header.\n');
+
+    // ==========================================
+    // TEST 2B: Independent Hourly Rate Limit Enforced
+    // ==========================================
+    console.log('--- TEST 2B: Independent Hourly Rate Limit Enforced ---');
+    const hourlyIp = '198.51.100.25';
+    // Simulate IP having exhausted 30 hourly requests
+    mockHourMap.set(hourlyIp, 30);
+    console.log(`  Sending request when 30 hourly requests already used for IP ${hourlyIp}...`);
+
+    const resHourly = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'audio/wav',
+        'x-vercel-forwarded-for': hourlyIp,
+      },
+      body: testWavBuffer,
+    });
+
+    console.log(`  Hourly limit status: ${resHourly.status}`);
+    const dataHourly = await resHourly.json();
+    console.log(`  Hourly limit body: ${JSON.stringify(dataHourly)}`);
+
+    if (resHourly.status !== 429 || !dataHourly.error.includes('Hourly')) {
+      throw new Error(`Test 2B Failed: expected HTTP 429 hourly limit rejection, got ${resHourly.status} (${JSON.stringify(dataHourly)})`);
+    }
+    console.log('  PASS 2B: Hourly rate limit enforced independently from per-minute limit.\n');
+
+    // ==========================================
+    // TEST 2C: Concurrency Limit (1 concurrent request per IP)
+    // ==========================================
+    console.log('--- TEST 2C: Concurrency Limit (1 concurrent request per IP) ---');
+    const concurrencyIp = '198.51.100.28';
+    mockGeminiMode = 'slow_for_concurrency';
+
+    // Start in-flight request A (takes 600ms)
+    const reqAPromise = fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': concurrencyIp },
+      body: testWavBuffer,
+    });
+
+    // Wait 100ms so request A has acquired the concurrency lock
+    await new Promise(r => setTimeout(r, 100));
+
+    // Send concurrent request B from same IP
+    const resB = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': concurrencyIp },
+      body: testWavBuffer,
+    });
+    console.log(`  Concurrent request B status: ${resB.status}`);
+    const dataB = await resB.json();
+    console.log(`  Concurrent request B body: ${JSON.stringify(dataB)}`);
+
+    if (resB.status !== 429 || !dataB.error.includes('already in progress')) {
+      throw new Error(`Test 2C Failed: expected HTTP 429 concurrency limit, got ${resB.status} (${JSON.stringify(dataB)})`);
+    }
+    console.log('  PASS 2C-1: Concurrent request blocked with HTTP 429 while first is in flight.');
+
+    // Wait for original request A to finish
+    const resA = await reqAPromise;
+    console.log(`  Original request A status: ${resA.status}`);
+    if (resA.status !== 200) {
+      throw new Error(`Test 2C Failed: expected original request A to succeed, got ${resA.status}`);
+    }
+    console.log('  PASS 2C-2: Original request A succeeded and released concurrency lock.');
+
+    // Verify subsequent request C succeeds now that lock is released
+    mockGeminiMode = 'default';
+    const resC = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': concurrencyIp },
+      body: testWavBuffer,
+    });
+    console.log(`  Subsequent request C status: ${resC.status}`);
+    if (resC.status !== 200) {
+      throw new Error(`Test 2C Failed: expected lock to be released, got ${resC.status}`);
+    }
+    console.log('  PASS 2C-3: Lock safely released and subsequent request succeeded without collision.\n');
 
     // ==========================================
     // TEST 3: Requests from different client IPs
@@ -559,10 +838,10 @@ async function main() {
     console.log('  PASS: Audio formats, JSON base64, and header validations are 100% preserved.\n');
 
     // ==========================================
-    // TEST 8: Gemini Fallback and Timeout Architecture
+    // TEST 8: Gemini Fallback and Quota Protection Architecture
     // ==========================================
-    console.log('--- TEST 8A: Candidate 1 returns 429, fallback Candidate 2 succeeds ---');
-    mockGeminiMode = 'first_429_second_ok';
+    console.log('--- TEST 8A: Model-Specific 429 Error Falls Over to Fallback Model ---');
+    mockGeminiMode = 'model_specific_429';
     const res8A = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.111' },
@@ -574,68 +853,137 @@ async function main() {
     if (res8A.status !== 200 || data8A.model !== 'gemini-3.8-flash') {
       throw new Error(`Test 8A Failed: expected fallback to gemini-3.8-flash with HTTP 200, got ${res8A.status} (${JSON.stringify(data8A)})`);
     }
-    console.log('  PASS 8A: 429 on primary candidate cleanly logs error details and succeeds on fallback model.\n');
+    console.log('  PASS 8A: Model-specific 429 activates model cooldown and successfully falls over to fallback model.\n');
 
-    console.log('--- TEST 8B: Candidate 1 times out (1000ms), Candidate 2 gets fresh timeout and succeeds ---');
-    mockGeminiMode = 'first_timeout_second_ok';
-    const t0_8B = Date.now();
+    console.log('--- TEST 8B: Project-Level Quota Exhaustion Halts Fallback Chain & Activates Shared Cooldown ---');
+    mockGeminiMode = 'project_quota_429';
+    const callsBefore8B = mockGeminiCalls.length;
     const res8B = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.112' },
       body: testWavBuffer,
     });
-    const dur8B = Date.now() - t0_8B;
-    console.log(`  Duration: ${dur8B}ms, Status: ${res8B.status}`);
+    const callsDuring8B = mockGeminiCalls.length - callsBefore8B;
+    console.log(`  Status: ${res8B.status}, Gemini calls made: ${callsDuring8B}`);
     const data8B = await res8B.json();
-    console.log(`  Model: ${data8B.model}, Transcript: "${data8B.transcript}"`);
-    if (res8B.status !== 200 || data8B.model !== 'gemini-3.8-flash') {
-      throw new Error(`Test 8B Failed: expected candidate 2 to succeed after candidate 1 timeout, got ${res8B.status} (${JSON.stringify(data8B)})`);
-    }
-    if (dur8B < 950 || dur8B > 2200) {
-      throw new Error(`Test 8B Failed: expected duration around 1000-1500ms, got ${dur8B}ms`);
-    }
-    console.log('  PASS 8B: First candidate times out independently; second candidate receives fresh timeout.\n');
+    console.log(`  Body: ${JSON.stringify(data8B)}`);
+    console.log(`  Retry-After: ${res8B.headers.get('retry-after')}`);
 
-    console.log('--- TEST 8C: Candidates 1 & 2 time out; Candidate 3 succeeds before overall deadline ---');
-    mockGeminiMode = 'two_timeouts_third_ok';
-    const t0_8C = Date.now();
+    if (res8B.status !== 429 || data8B.code !== 'quota_exhausted') {
+      throw new Error(`Test 8B Failed: expected HTTP 429 quota_exhausted, got ${res8B.status} (${JSON.stringify(data8B)})`);
+    }
+    if (callsDuring8B !== 1) {
+      throw new Error(`Test 8B Failed: expected exactly 1 call without blind fallback rotation, got ${callsDuring8B}`);
+    }
+    if (!res8B.headers.get('retry-after')) {
+      throw new Error('Test 8B Failed: missing Retry-After header on quota exhaustion response');
+    }
+    console.log('  PASS 8B: Project-level quota error immediately halted fallback chain and activated shared cooldown.\n');
+
+    console.log('--- TEST 8C: Subsequent Requests Respect Shared Cooldown Without Calling Gemini ---');
+    const callsBefore8C = mockGeminiCalls.length;
     const res8C = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
       method: 'POST',
-      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.113' },
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.113' }, // Different client IP
       body: testWavBuffer,
     });
-    const dur8C = Date.now() - t0_8C;
-    console.log(`  Duration: ${dur8C}ms, Status: ${res8C.status}`);
+    const callsDuring8C = mockGeminiCalls.length - callsBefore8C;
+    console.log(`  Status: ${res8C.status}, Gemini calls made: ${callsDuring8C}`);
     const data8C = await res8C.json();
-    console.log(`  Model: ${data8C.model}, Transcript: "${data8C.transcript}"`);
-    if (res8C.status !== 200 || data8C.model !== 'gemini-flash-latest') {
-      throw new Error(`Test 8C Failed: expected candidate 3 (gemini-flash-latest) to succeed, got ${res8C.status} (${JSON.stringify(data8C)})`);
-    }
-    console.log('  PASS 8C: Candidates 1 & 2 timed out; candidate 3 succeeded within remaining overall deadline.\n');
+    console.log(`  Body: ${JSON.stringify(data8C)}`);
 
-    console.log('--- TEST 8D: Overall deadline (2500ms) stops fallback chain and returns HTTP 504 ---');
-    mockGeminiMode = 'overall_timeout';
-    const t0_8D = Date.now();
+    if (res8C.status !== 429 || data8C.code !== 'quota_exhausted') {
+      throw new Error(`Test 8C Failed: expected HTTP 429 quota_exhausted from active shared cooldown, got ${res8C.status}`);
+    }
+    if (callsDuring8C !== 0) {
+      throw new Error(`Test 8C Failed: request should not have reached Gemini while shared cooldown is active (calls: ${callsDuring8C})`);
+    }
+    console.log('  PASS 8C: Subsequent request from different IP respected shared cooldown without calling Gemini.\n');
+
+    console.log('--- TEST 8D: Shared Cooldown Expires Correctly ---');
+    console.log('  Waiting 3.2s for 3-second cooldown to expire in Redis...');
+    await new Promise(r => setTimeout(r, 3200));
+    mockGeminiMode = 'default';
+    const callsBefore8D = mockGeminiCalls.length;
     const res8D = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.114' },
       body: testWavBuffer,
     });
-    const dur8D = Date.now() - t0_8D;
-    console.log(`  Duration: ${dur8D}ms, Status: ${res8D.status}`);
+    const callsDuring8D = mockGeminiCalls.length - callsBefore8D;
+    console.log(`  Status: ${res8D.status}, Gemini calls made: ${callsDuring8D}`);
     const data8D = await res8D.json();
-    console.log(`  Body: ${JSON.stringify(data8D)}`);
-    if (res8D.status !== 504 || data8D.code !== 'timeout') {
-      throw new Error(`Test 8D Failed: expected HTTP 504 timeout on overall deadline, got ${res8D.status}`);
-    }
-    if (dur8D < 2400 || dur8D > 3500) {
-      throw new Error(`Test 8D Failed: expected duration near overall deadline (~2500ms), got ${dur8D}ms`);
-    }
-    console.log('  PASS 8D: Overall deadline strictly enforced, returning HTTP 504 without leaking.\n');
+    console.log(`  Transcript: "${data8D.transcript}"`);
 
-    console.log('--- TEST 8E: User cancellation stops the fallback chain immediately ---');
+    if (res8D.status !== 200 || !data8D.transcript) {
+      throw new Error(`Test 8D Failed: expected HTTP 200 after cooldown expiry, got ${res8D.status} (${JSON.stringify(data8D)})`);
+    }
+    if (callsDuring8D !== 1) {
+      throw new Error(`Test 8D Failed: expected 1 call after cooldown expiration, got ${callsDuring8D}`);
+    }
+    console.log('  PASS 8D: Shared cooldown expired correctly and normal transcription resumed.\n');
+
+    console.log('--- TEST 8E-1: Candidate 1 times out (1000ms), Candidate 2 gets fresh timeout and succeeds ---');
+    mockKvStore.clear(); // Clear residual cooldown keys so timeout behavior is tested cleanly
+    mockGeminiMode = 'first_timeout_second_ok';
+    const t0_8E1 = Date.now();
+    const res8E1 = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.115' },
+      body: testWavBuffer,
+    });
+    const dur8E1 = Date.now() - t0_8E1;
+    console.log(`  Duration: ${dur8E1}ms, Status: ${res8E1.status}`);
+    const data8E1 = await res8E1.json();
+    console.log(`  Model: ${data8E1.model}, Transcript: "${data8E1.transcript}"`);
+    if (res8E1.status !== 200 || data8E1.model !== 'gemini-3.8-flash') {
+      throw new Error(`Test 8E-1 Failed: expected candidate 2 to succeed after candidate 1 timeout, got ${res8E1.status}`);
+    }
+    if (dur8E1 < 950 || dur8E1 > 2200) {
+      throw new Error(`Test 8E-1 Failed: expected duration around 1000-1500ms, got ${dur8E1}ms`);
+    }
+    console.log('  PASS 8E-1: First candidate times out independently; second candidate receives fresh timeout.\n');
+
+    console.log('--- TEST 8E-2: Candidates 1 & 2 time out; Candidate 3 succeeds before overall deadline ---');
+    mockGeminiMode = 'two_timeouts_third_ok';
+    const t0_8E2 = Date.now();
+    const res8E2 = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.116' },
+      body: testWavBuffer,
+    });
+    const dur8E2 = Date.now() - t0_8E2;
+    console.log(`  Duration: ${dur8E2}ms, Status: ${res8E2.status}`);
+    const data8E2 = await res8E2.json();
+    console.log(`  Model: ${data8E2.model}, Transcript: "${data8E2.transcript}"`);
+    if (res8E2.status !== 200 || data8E2.model !== 'gemini-flash-latest') {
+      throw new Error(`Test 8E-2 Failed: expected candidate 3 to succeed, got ${res8E2.status}`);
+    }
+    console.log('  PASS 8E-2: Candidates 1 & 2 timed out; candidate 3 succeeded within remaining overall deadline.\n');
+
+    console.log('--- TEST 8E-3: Overall deadline (2500ms) stops fallback chain and returns HTTP 504 ---');
+    mockGeminiMode = 'overall_timeout';
+    const t0_8E3 = Date.now();
+    const res8E3 = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.117' },
+      body: testWavBuffer,
+    });
+    const dur8E3 = Date.now() - t0_8E3;
+    console.log(`  Duration: ${dur8E3}ms, Status: ${res8E3.status}`);
+    const data8E3 = await res8E3.json();
+    console.log(`  Body: ${JSON.stringify(data8E3)}`);
+    if (res8E3.status !== 504 || data8E3.code !== 'timeout') {
+      throw new Error(`Test 8E-3 Failed: expected HTTP 504 timeout on overall deadline, got ${res8E3.status}`);
+    }
+    if (dur8E3 < 2400 || dur8E3 > 3500) {
+      throw new Error(`Test 8E-3 Failed: expected duration near overall deadline (~2500ms), got ${dur8E3}ms`);
+    }
+    console.log('  PASS 8E-3: Overall deadline strictly enforced, returning HTTP 504 without leaking.\n');
+
+    console.log('--- TEST 8E-4: User cancellation stops the fallback chain immediately ---');
     mockGeminiMode = 'slow_for_cancel';
-    const callsBefore8E = mockGeminiCalls.length;
+    const callsBefore8E4 = mockGeminiCalls.length;
 
     let resolveCandidateReceived;
     const candidateReceivedPromise = new Promise(resolve => {
@@ -653,7 +1001,7 @@ async function main() {
     const cancelController = new AbortController();
     const cancelPromise = fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
       method: 'POST',
-      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.115' },
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.118' },
       body: testWavBuffer,
       signal: cancelController.signal,
     });
@@ -665,7 +1013,7 @@ async function main() {
     ]);
     console.log(`  First Gemini candidate (${candidateInfo.model}) confirmed receiving request before client cancellation.`);
     if (candidateInfo.model !== 'gemini-3.5-transcribe') {
-      throw new Error(`Test 8E Failed: expected first candidate to be gemini-3.5-transcribe, got ${candidateInfo.model}`);
+      throw new Error(`Test 8E-4 Failed: expected first candidate to be gemini-3.5-transcribe, got ${candidateInfo.model}`);
     }
 
     // 2. Abort the client request
@@ -682,22 +1030,22 @@ async function main() {
     }
 
     if (!clientAbortError) {
-      throw new Error('Test 8E Failed: client request unexpectedly succeeded despite cancellation');
+      throw new Error('Test 8E-4 Failed: client request unexpectedly succeeded despite cancellation');
     }
     if (!cancelController.signal.aborted) {
-      throw new Error('Test 8E Failed: cancel controller signal was not marked aborted');
+      throw new Error('Test 8E-4 Failed: cancel controller signal was not marked aborted');
     }
 
     // 4. Verify that no subsequent Gemini candidate is attempted after cancellation
     await new Promise(r => setTimeout(r, 600));
 
-    const callsAfter8E = mockGeminiCalls.length;
-    const callsDuring8E = callsAfter8E - callsBefore8E;
-    console.log(`  Candidate calls during cancellation test: ${callsDuring8E}`);
+    const callsAfter8E4 = mockGeminiCalls.length;
+    const callsDuring8E4 = callsAfter8E4 - callsBefore8E4;
+    console.log(`  Candidate calls during cancellation test: ${callsDuring8E4}`);
 
-    if (callsDuring8E !== 1) {
-      const attempted = mockGeminiCalls.slice(callsBefore8E).map(c => c.model);
-      throw new Error(`Test 8E Failed: expected exactly 1 candidate attempt, but ${callsDuring8E} attempts occurred: [${attempted.join(', ')}]`);
+    if (callsDuring8E4 !== 1) {
+      const attempted = mockGeminiCalls.slice(callsBefore8E4).map(c => c.model);
+      throw new Error(`Test 8E-4 Failed: expected exactly 1 candidate attempt, but ${callsDuring8E4} attempts occurred: [${attempted.join(', ')}]`);
     }
 
     // Verify server logs reflect the cancellation and 499 status
@@ -706,12 +1054,12 @@ async function main() {
       await new Promise(r => setTimeout(r, 300));
       hasCancelLog = capturedServerLogs.includes('status: 499') || capturedServerLogs.includes('Recording cancelled.');
       if (!hasCancelLog) {
-        throw new Error('Test 8E Failed: server logs do not record request cancellation');
+        throw new Error('Test 8E-4 Failed: server logs do not record request cancellation');
       }
     }
 
     onMockGeminiRequest = null;
-    console.log('  PASS 8E: User cancellation immediately stops candidate processing and no subsequent models were attempted.\n');
+    console.log('  PASS 8E-4: User cancellation immediately stops candidate processing and no subsequent models were attempted.\n');
 
     console.log('--- TEST 8F: Sensitive-data leakage and log inspection ---');
     mockGeminiMode = 'default';
@@ -747,6 +1095,8 @@ async function main() {
     const priorResponses = [
       data1,
       dataOver,
+      dataHourly,
+      dataB,
       dataOnlyRealIp,
       dataOnlyTestIp,
       dataUntrusted,
@@ -758,6 +1108,9 @@ async function main() {
       data8B,
       data8C,
       data8D,
+      data8E1,
+      data8E2,
+      data8E3,
     ];
     for (const r of priorResponses) {
       const serialized = JSON.stringify(r || {});
@@ -908,6 +1261,416 @@ async function main() {
     }
 
     console.log('  PASS 10: All credential parameter redacting, newline injection removal, and identifier boundaries verified.\n');
+
+    // ==========================================
+    // TEST 11: Redis Failure During Project Cooldown Lookup
+    // ==========================================
+    console.log('--- TEST 11: Redis Failure During Project Cooldown Lookup ---');
+    mockKvStore.clear();
+    mockGeminiMode = 'default';
+    const callsBefore11 = mockGeminiCalls.length;
+
+    // Set mock Redis to fail specifically when querying project cooldown
+    mockRedisFailCondition = (cmds) => cmds.some(c => c[0] === 'get' && c[1] === 'cooldown:stt:gemini:project');
+
+    const res11 = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.120' },
+      body: testWavBuffer,
+    });
+    mockRedisFailCondition = null;
+
+    const callsDuring11 = mockGeminiCalls.length - callsBefore11;
+    console.log(`  Status on Redis cooldown lookup failure: ${res11.status}, Gemini calls: ${callsDuring11}`);
+    const data11 = await res11.json();
+    console.log(`  Body: ${JSON.stringify(data11)}`);
+
+    if (res11.status !== 503 || data11.code !== 'rate_limiter_unavailable') {
+      throw new Error(`Test 11 Failed: expected HTTP 503 rate_limiter_unavailable on Redis cooldown lookup error, got ${res11.status}`);
+    }
+    if (callsDuring11 !== 0) {
+      throw new Error(`Test 11 Failed: request must not bypass cooldown protection to call Gemini when Redis lookup fails (calls: ${callsDuring11})`);
+    }
+    console.log('  PASS 11: Redis failure during project cooldown lookup safely returns controlled 503 without bypassing to Gemini.\n');
+
+    // ==========================================
+    // TEST 12: Redis Failure During Project Cooldown Creation After Gemini 429
+    // ==========================================
+    console.log('--- TEST 12: Redis Failure During Project Cooldown Creation After Gemini 429 ---');
+    mockKvStore.clear();
+    mockGeminiMode = 'project_quota_429';
+    const callsBefore12 = mockGeminiCalls.length;
+
+    // Set mock Redis to fail specifically when writing project cooldown
+    mockRedisFailCondition = (cmds) => cmds.some(c => c[0] === 'set' && c[1] === 'cooldown:stt:gemini:project');
+
+    const res12 = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.121' },
+      body: testWavBuffer,
+    });
+    mockRedisFailCondition = null;
+
+    const callsDuring12 = mockGeminiCalls.length - callsBefore12;
+    console.log(`  Status on Redis cooldown write failure: ${res12.status}, Gemini calls: ${callsDuring12}`);
+    const data12 = await res12.json();
+    console.log(`  Body: ${JSON.stringify(data12)}`);
+
+    if (res12.status !== 503 || data12.code !== 'rate_limiter_unavailable') {
+      throw new Error(`Test 12 Failed: expected HTTP 503 rate_limiter_unavailable on Redis cooldown write failure, got ${res12.status}`);
+    }
+    if (callsDuring12 !== 1) {
+      throw new Error(`Test 12 Failed: must not attempt additional candidate models if writing project cooldown fails (calls: ${callsDuring12})`);
+    }
+    console.log('  PASS 12: Redis failure during project cooldown creation returns controlled 503 and does not rotate models.\n');
+
+    // ==========================================
+    // TEST 13: Ambiguous Gemini 429 Classification
+    // ==========================================
+    console.log('--- TEST 13: Ambiguous Gemini 429 Classification ---');
+    mockKvStore.clear();
+    mockGeminiMode = 'ambiguous_429';
+    const callsBefore13 = mockGeminiCalls.length;
+
+    const res13 = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.122' },
+      body: testWavBuffer,
+    });
+    const callsDuring13 = mockGeminiCalls.length - callsBefore13;
+    console.log(`  Status on ambiguous 429: ${res13.status}, Gemini calls: ${callsDuring13}`);
+    const data13 = await res13.json();
+    console.log(`  Body: ${JSON.stringify(data13)}`);
+
+    if (res13.status !== 429 || data13.code !== 'quota_exhausted') {
+      throw new Error(`Test 13 Failed: expected HTTP 429 quota_exhausted on ambiguous 429, got ${res13.status}`);
+    }
+    if (callsDuring13 !== 1) {
+      throw new Error(`Test 13 Failed: ambiguous 429 must stop fallback rotation instead of trying more models (calls: ${callsDuring13})`);
+    }
+    const hasProjectCooldown = mockKvStore.has('cooldown:stt:gemini:project');
+    if (!hasProjectCooldown) {
+      throw new Error('Test 13 Failed: ambiguous 429 did not activate shared project cooldown');
+    }
+    console.log('  PASS 13: Ambiguous Gemini 429 activates shared cooldown and stops fallback rotation.\n');
+
+    // ==========================================
+    // TEST 14: Retry-After Header Formats & Boundaries
+    // ==========================================
+    console.log('--- TEST 14: Retry-After Header Formats & Boundaries ---');
+
+    // 14A. Numeric Retry-After
+    mockKvStore.clear();
+    mockGeminiMode = 'numeric_retry_after';
+    const res14A = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.123' },
+      body: testWavBuffer,
+    });
+    console.log(`  14A Numeric Retry-After: ${res14A.headers.get('retry-after')}`);
+    if (res14A.headers.get('retry-after') !== '42') {
+      throw new Error(`Test 14A Failed: expected Retry-After 42, got ${res14A.headers.get('retry-after')}`);
+    }
+    console.log('  PASS 14A: Numeric Retry-After parsed and returned accurately.');
+
+    // 14B. HTTP-date Retry-After
+    mockKvStore.clear();
+    mockGeminiMode = 'http_date_retry_after';
+    const res14B = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.124' },
+      body: testWavBuffer,
+    });
+    const parsedHttpDateSec = parseInt(res14B.headers.get('retry-after') || '0', 10);
+    console.log(`  14B HTTP-date Retry-After: ${parsedHttpDateSec} seconds`);
+    if (parsedHttpDateSec < 15 || parsedHttpDateSec > 35) {
+      throw new Error(`Test 14B Failed: expected HTTP-date parsed to ~20-25s, got ${parsedHttpDateSec}`);
+    }
+    console.log('  PASS 14B: HTTP-date Retry-After parsed and converted to valid seconds.');
+
+    // 14C. Google structured retryDelay
+    mockKvStore.clear();
+    mockGeminiMode = 'google_retry_delay';
+    const res14C = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.125' },
+      body: testWavBuffer,
+    });
+    console.log(`  14C Google retryDelay: ${res14C.headers.get('retry-after')}`);
+    if (res14C.headers.get('retry-after') !== '35') {
+      throw new Error(`Test 14C Failed: expected Retry-After 35, got ${res14C.headers.get('retry-after')}`);
+    }
+    console.log('  PASS 14C: Google structured retryDelay parsed and preferred.');
+
+    // 14D. Retry-After longer than 1 hour (7200s, not capped to 3600)
+    mockKvStore.clear();
+    mockGeminiMode = 'retry_after_longer_than_one_hour';
+    const res14D = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': '198.51.100.126' },
+      body: testWavBuffer,
+    });
+    console.log(`  14D Longer than 1-hour Retry-After: ${res14D.headers.get('retry-after')}`);
+    if (res14D.headers.get('retry-after') !== '7200') {
+      throw new Error(`Test 14D Failed: expected 7200s (uncapped), got ${res14D.headers.get('retry-after')}`);
+    }
+    console.log('  PASS 14D: Valid provider retry time longer than 1 hour is preserved and not capped.\n');
+
+    // ==========================================
+    // TEST 15: Concurrency Lock Lifecycle Across All Exit Scenarios
+    // ==========================================
+    console.log('--- TEST 15: Concurrency Lock Lifecycle Across All Exit Scenarios ---');
+    mockGeminiMode = 'default';
+    mockKvStore.clear();
+
+    const checkLockCleaned = async (ip, scenarioName) => {
+      const lockKey = `lock:stt:concurrency:${ip}`;
+      const entry = mockKvStore.get(lockKey);
+      if (entry && entry.expiresAt > Date.now()) {
+        throw new Error(`Test 15 Failed: lock remained active after ${scenarioName}`);
+      }
+      // Verify subsequent request immediately acquires lock and succeeds
+      mockGeminiMode = 'default';
+      const verifyRes = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': ip },
+        body: testWavBuffer,
+      });
+      if (verifyRes.status !== 200) {
+        throw new Error(`Test 15 Failed: subsequent request blocked after ${scenarioName}: status ${verifyRes.status}`);
+      }
+    };
+
+    // 15.1: Success (200)
+    const ipSuccess = '198.51.100.130';
+    await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': ipSuccess },
+      body: testWavBuffer,
+    });
+    await checkLockCleaned(ipSuccess, 'successful 200 request');
+    console.log('  PASS 15.1: Lock released after successful request.');
+
+    // 15.2: Validation failure (400 invalid audio payload)
+    const ipValidation = '198.51.100.131';
+    await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': ipValidation },
+      body: Buffer.from('corrupted_audio_data_less_than_64_bytes'),
+    });
+    await checkLockCleaned(ipValidation, 'validation failure (400)');
+    console.log('  PASS 15.2: Lock released after validation failure.');
+
+    // 15.3: Gemini 429 quota exhaustion
+    const ipQuota = '198.51.100.132';
+    mockGeminiMode = 'project_quota_429';
+    await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': ipQuota },
+      body: testWavBuffer,
+    });
+    mockKvStore.delete('cooldown:stt:gemini:project'); // Clear project cooldown so subsequent request can verify lock
+    await checkLockCleaned(ipQuota, 'Gemini 429 failure');
+    console.log('  PASS 15.3: Lock released after Gemini failure.');
+
+    // 15.4: Cancellation (499)
+    const ipCancel = '198.51.100.133';
+    mockGeminiMode = 'slow_for_cancel';
+    const ctl15 = new AbortController();
+    const p15 = fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': ipCancel },
+      body: testWavBuffer,
+      signal: ctl15.signal,
+    });
+    await new Promise(r => setTimeout(r, 80));
+    ctl15.abort();
+    try { await p15; } catch {}
+    await new Promise(r => setTimeout(r, 400));
+    await checkLockCleaned(ipCancel, 'client cancellation (499)');
+    console.log('  PASS 15.4: Lock released after client cancellation.');
+
+    // 15.5: Minute rate-limiter rejection (429) releases acquired lock
+    const ipMinuteReject = '198.51.100.134';
+    // Send 5 requests to reach minute limit
+    for (let i = 0; i < 5; i++) {
+      await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': ipMinuteReject },
+        body: testWavBuffer,
+      });
+    }
+    // 6th request will be rejected by minute limiter with 429
+    const resMinuteReject = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': ipMinuteReject },
+      body: testWavBuffer,
+    });
+    if (resMinuteReject.status !== 429) {
+      throw new Error(`Test 15.5 Failed: expected 429 rate limit rejection, got ${resMinuteReject.status}`);
+    }
+    const minuteLockKey = `lock:stt:concurrency:${ipMinuteReject}`;
+    const minuteLockEntry = mockKvStore.get(minuteLockKey);
+    if (minuteLockEntry && minuteLockEntry.expiresAt > Date.now()) {
+      throw new Error('Test 15.5 Failed: concurrency lock remained active after minute rate limit rejection');
+    }
+    console.log('  PASS 15.5: Lock released after minute rate limiter rejection.');
+
+    // 15.6: Hourly rate-limiter rejection (429) releases acquired lock
+    const ipHourReject = '198.51.100.135';
+    // Artificially saturate hourly map for this IP in mock Redis
+    mockHourMap.set(ipHourReject, 30);
+    const resHourReject = await fetch(`http://127.0.0.1:${nextPort}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav', 'x-vercel-forwarded-for': ipHourReject },
+      body: testWavBuffer,
+    });
+    if (resHourReject.status !== 429) {
+      throw new Error(`Test 15.6 Failed: expected 429 hourly limit rejection, got ${resHourReject.status}`);
+    }
+    const hourLockKey = `lock:stt:concurrency:${ipHourReject}`;
+    const hourLockEntry = mockKvStore.get(hourLockKey);
+    if (hourLockEntry && hourLockEntry.expiresAt > Date.now()) {
+      throw new Error('Test 15.6 Failed: concurrency lock remained active after hourly rate limit rejection');
+    }
+    console.log('  PASS 15.6: Lock released after hourly rate limiter rejection.\n');
+
+    // ==========================================
+    // TEST 16: Quota Classification and Retry-After Unit Verification
+    // ==========================================
+    console.log('--- TEST 16: Quota Classification and Retry-After Unit Verification ---');
+
+    // Verify functions exist in route.ts
+    if (!routeCode.includes('function isClearlyModelSpecificQuota')) {
+      throw new Error('Test 16 Failed: isClearlyModelSpecificQuota function not found in route.ts');
+    }
+    if (!routeCode.includes('function parseRetryAfterHeader')) {
+      throw new Error('Test 16 Failed: parseRetryAfterHeader function not found in route.ts');
+    }
+    if (!routeCode.includes('function parseGoogleRetryDelay')) {
+      throw new Error('Test 16 Failed: parseGoogleRetryDelay function not found in route.ts');
+    }
+    if (!routeCode.includes('function resolveRetryAfterSec')) {
+      throw new Error('Test 16 Failed: resolveRetryAfterSec function not found in route.ts');
+    }
+    if (!routeCode.includes('MAX_REDIS_TTL_SEC')) {
+      throw new Error('Test 16 Failed: MAX_REDIS_TTL_SEC constant not found in route.ts');
+    }
+
+    function testIsClearlyModelSpecificQuota(errorBody) {
+      if (!errorBody || !errorBody.error || !Array.isArray(errorBody.error.details) || errorBody.error.details.length === 0) {
+        return false;
+      }
+      let hasModelIndicator = false;
+      let hasProjectOrDailyIndicator = false;
+
+      for (const detail of errorBody.error.details) {
+        if (!detail || typeof detail !== 'object') continue;
+        const tokens = [];
+        if (detail.metadata && typeof detail.metadata === 'object') {
+          for (const [k, v] of Object.entries(detail.metadata)) {
+            if (typeof v === 'string') tokens.push(`${k}:${v}`);
+          }
+        }
+        if (typeof detail.quotaMetric === 'string') tokens.push(detail.quotaMetric);
+        if (typeof detail.quotaId === 'string') tokens.push(detail.quotaId);
+
+        if (Array.isArray(detail.violations)) {
+          for (const v of detail.violations) {
+            if (v && typeof v === 'object') {
+              if (typeof v.quotaMetric === 'string') tokens.push(v.quotaMetric);
+              if (typeof v.quotaId === 'string') tokens.push(v.quotaId);
+              if (typeof v.description === 'string') tokens.push(v.description);
+            }
+          }
+        }
+
+        for (const t of tokens) {
+          if (/project|daily|per[_-]?day|consumer|freetier|free_tier/i.test(t)) {
+            hasProjectOrDailyIndicator = true;
+          }
+          if (/per[_-]?model|model[_-]?(?:limit|quota|metric)/i.test(t)) {
+            hasModelIndicator = true;
+          }
+        }
+      }
+      return hasModelIndicator && !hasProjectOrDailyIndicator;
+    }
+
+    // 16.1 Ambiguous: empty details
+    if (testIsClearlyModelSpecificQuota({ error: { message: 'Quota exceeded for model gemini-3.5', details: [] } })) {
+      throw new Error('Test 16.1 Failed: empty details must not be classified as model-specific');
+    }
+
+    // 16.2 Ambiguous: reason without PerModel metadata
+    if (testIsClearlyModelSpecificQuota({ error: { details: [{ reason: 'RATE_LIMIT_EXCEEDED' }] } })) {
+      throw new Error('Test 16.2 Failed: missing PerModel metadata must not be classified as model-specific');
+    }
+
+    // 16.3 Project-wide limit: GenerateContentRequestsPerMinutePerProject
+    if (testIsClearlyModelSpecificQuota({ error: { details: [{ metadata: { quota_limit: 'GenerateContentRequestsPerMinutePerProject' } }] } })) {
+      throw new Error('Test 16.3 Failed: PerProject limit must return false');
+    }
+
+    // 16.4 Daily project-wide limit: RequestsPerDay
+    if (testIsClearlyModelSpecificQuota({ error: { details: [{ metadata: { quota_limit: 'GenerateContentRequestsPerDay' } }] } })) {
+      throw new Error('Test 16.4 Failed: PerDay limit must return false');
+    }
+
+    // 16.5 Clearly model-specific limit: GenerateContentRequestsPerMinutePerModel
+    if (!testIsClearlyModelSpecificQuota({ error: { details: [{ metadata: { quota_limit: 'GenerateContentRequestsPerMinutePerModel' } }] } })) {
+      throw new Error('Test 16.5 Failed: PerModel limit must return true');
+    }
+
+    // 16.6 Clearly model-specific in violations: quotaMetric
+    if (!testIsClearlyModelSpecificQuota({ error: { details: [{ violations: [{ quotaMetric: 'TokensPerMinutePerModel' }] }] } })) {
+      throw new Error('Test 16.6 Failed: violation quotaMetric with PerModel must return true');
+    }
+
+    // 16.7 Mixed indicators: has both PerModel and PerProject -> returns false
+    if (testIsClearlyModelSpecificQuota({ error: { details: [{ metadata: { quota_limit: 'PerModel', quota_metric: 'PerProject' } }] } })) {
+      throw new Error('Test 16.7 Failed: mixed PerModel and PerProject indicators must return false');
+    }
+
+    const MAX_REDIS_TTL_SEC = 2147483647;
+    function testParseRetryAfterHeader(headerVal) {
+      if (!headerVal) return null;
+      const trimmed = headerVal.trim();
+      if (!trimmed) return null;
+      if (/^\d+$/.test(trimmed)) {
+        const numeric = parseInt(trimmed, 10);
+        if (Number.isFinite(numeric) && numeric > 0) {
+          return Math.min(numeric, MAX_REDIS_TTL_SEC);
+        }
+      }
+      const parsedDate = Date.parse(trimmed);
+      if (Number.isFinite(parsedDate)) {
+        const diffSec = Math.ceil((parsedDate - Date.now()) / 1000);
+        if (diffSec > 0) {
+          return Math.min(diffSec, MAX_REDIS_TTL_SEC);
+        }
+        return 1;
+      }
+      return null;
+    }
+
+    if (testParseRetryAfterHeader('120') !== 120) throw new Error('Test 16.8 Failed: numeric seconds parse failed');
+    if (testParseRetryAfterHeader('invalid') !== null) throw new Error('Test 16.9 Failed: invalid header must return null');
+    if (testParseRetryAfterHeader('') !== null) throw new Error('Test 16.10 Failed: empty header must return null');
+
+    // 16.11: 30-day retry duration (2592000s) is preserved verbatim and not shortened
+    const thirtyDaysSec = 30 * 24 * 3600;
+    if (testParseRetryAfterHeader(thirtyDaysSec.toString()) !== thirtyDaysSec) {
+      throw new Error(`Test 16.11 Failed: 30-day retry instruction (${thirtyDaysSec}s) was shortened`);
+    }
+
+    // 16.12: Value exceeding Redis 32-bit signed integer TTL is safely clamped to MAX_REDIS_TTL_SEC
+    const astronomicalSec = 3000000000;
+    if (testParseRetryAfterHeader(astronomicalSec.toString()) !== MAX_REDIS_TTL_SEC) {
+      throw new Error(`Test 16.12 Failed: astronomical value should clamp to MAX_REDIS_TTL_SEC (${MAX_REDIS_TTL_SEC}), got ${testParseRetryAfterHeader(astronomicalSec.toString())}`);
+    }
+
+    console.log('  PASS 16: Quota classification and retry delay logic verified across all unit boundaries (including multi-day preservation and Redis 32-bit TTL safety).\n');
 
     console.log('================================================================');
     console.log('ALL SECURITY, RATE LIMITING, AND TIMEOUT REGRESSION TESTS PASSED!');

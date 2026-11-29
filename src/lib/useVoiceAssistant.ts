@@ -533,6 +533,28 @@ class VoiceSession {
           if (!signal.aborted) this.listen();
           return;
         }
+        if (data.code === "quota_exhausted") {
+          logDiagnostic("Stage A: STT", `[${turnId}] Gemini quota exhausted: ${data.error || "quota_exhausted"}`);
+          clearTimeout(this.timer);
+          this.timer = undefined;
+          this.fail(
+            "Friday's voice service is temporarily resting due to AI provider quota limits. You can still chat with Friday using the text box below, or tap retry in a moment.",
+            "quota_exhausted",
+            "transcription_error"
+          );
+          return;
+        }
+        if (data.code === "rate_limited") {
+          logDiagnostic("Stage A: STT", `[${turnId}] Transcription rate limit reached: ${data.error || "rate_limited"}`);
+          clearTimeout(this.timer);
+          this.timer = undefined;
+          this.fail(
+            data.error || "You've reached the recording limit. Please wait a moment before trying again.",
+            "rate_limited",
+            "transcription_error"
+          );
+          return;
+        }
         logDiagnostic("Stage A: STT", `[${turnId}] Transcription rejected with HTTP ${res.status}: ${data.error || "error"}`);
         throw new Error(data.error || "Voice transcription failed. Please retry.");
       }
