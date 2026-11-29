@@ -72,6 +72,43 @@ function getTrustedClientIp(req: NextRequest): string | null {
   return null;
 }
 
+/**
+ * Safely parses and bounds a timeout environment variable.
+ * Falls back to defaultMs on missing, empty, NaN, non-finite, negative, or zero values.
+ * Clamps valid positive values strictly between minMs and maxMs.
+ */
+function resolveTimeout(raw: string | undefined, defaultMs: number, minMs: number, maxMs: number): number {
+  if (!raw || typeof raw !== "string") return defaultMs;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) return defaultMs;
+  return Math.min(Math.max(Math.floor(parsed), minMs), maxMs);
+}
+
+/**
+ * Sanitizes structured error identifiers (status, reason, retry-after).
+ * Permits only safe alphanumeric and underscore/hyphen characters.
+ */
+function sanitizeIdentifier(val: unknown, maxLen = 50): string {
+  if (typeof val !== "string") return "";
+  return val
+    .replace(/[^A-Za-z0-9_.-]/g, "")
+    .slice(0, maxLen);
+}
+
+/**
+ * Sanitizes external error messages to prevent credential, audio, or injection exposure.
+ */
+function sanitizeErrorMessage(msg: unknown): string {
+  if (typeof msg !== "string") return "";
+  return msg
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[^\x20-\x7E]/g, "")
+    .replace(/AIza[0-9A-Za-z-_]{35}/g, "[REDACTED]")
+    .replace(/(key|token|auth|password|secret)=[^\s&]+/gi, "$1=[REDACTED]")
+    .slice(0, 150)
+    .trim();
+}
+
 const MAX_AUDIO_BYTES = 3 * 1024 * 1024;
 const MAX_JSON_BYTES = Math.ceil(MAX_AUDIO_BYTES / 3) * 4 + 1024;
 const audioTypes = ["audio/webm", "audio/mp4", "audio/ogg", "audio/wav", "audio/aac"];
@@ -164,7 +201,7 @@ export async function POST(req: NextRequest) {
     if (!reader) throw new Error();
     const chunks: Uint8Array[] = [];
     let received = 0;
-    for (;;) {
+    for (; ;) {
       const { done, value } = await reader.read();
       if (done) break;
       received += value.length;
@@ -207,13 +244,21 @@ export async function POST(req: NextRequest) {
   );
 
   const base64Audio = audio.toString("base64");
-  const deadline = AbortSignal.timeout(18000);
-  const signal = AbortSignal.any([req.signal, deadline]);
+  const OVERALL_DEADLINE_MS = resolveTimeout(process.env.STT_OVERALL_TIMEOUT_MS, 24000, 1000, 28000);
+  const CANDIDATE_TIMEOUT_MS = resolveTimeout(process.env.STT_CANDIDATE_TIMEOUT_MS, 10000, 500, 15000);
+  const overallDeadline = AbortSignal.timeout(OVERALL_DEADLINE_MS);
+  const geminiBaseUrl = process.env.GEMINI_API_BASE_URL?.trim() || "https://generativelanguage.googleapis.com";
 
   let lastCandidateError = "";
 
   for (const candidate of candidateModels) {
+    if (req.signal.aborted) return failure(499, "cancelled", "Recording cancelled.");
+    if (overallDeadline.aborted) return failure(504, "timeout", "Transcription timed out.");
+
     model = candidate;
+    const candidateDeadline = AbortSignal.timeout(CANDIDATE_TIMEOUT_MS);
+    const candidateSignal = AbortSignal.any([req.signal, overallDeadline, candidateDeadline]);
+
     try {
       // Note: gemini-3.5-transcribe does not accept systemInstruction ("Developer instruction is not enabled").
       // Supplying the audio inlineData with prompt in contents ensures broad cross-model compatibility.
@@ -230,36 +275,64 @@ export async function POST(req: NextRequest) {
       };
 
       const res = await fetch(
-        "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent",
+        `${geminiBaseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
           body: JSON.stringify(requestPayload),
-          signal,
+          signal: candidateSignal,
           cache: "no-store",
         }
       );
 
       if (!res.ok) {
-        lastCandidateError = `HTTP ${res.status} from ${model}`;
+        let errorBody: {
+          error?: {
+            code?: number;
+            message?: string;
+            status?: string;
+            details?: Array<{ reason?: string;[key: string]: unknown }>;
+          };
+        } | null = null;
+
+        try {
+          errorBody = await res.json();
+        } catch {
+          // If non-JSON or body stream cannot be parsed, safely ignore
+        }
+
+        const errStatus = sanitizeIdentifier(errorBody?.error?.status, 50);
+        const errReason = sanitizeIdentifier(errorBody?.error?.details?.find((d) => d && typeof d.reason === "string")?.reason, 50);
+        const errMessage = sanitizeErrorMessage(errorBody?.error?.message);
+        const retryAfter = sanitizeIdentifier(res.headers.get("retry-after")?.trim(), 10);
+
+        const errorDetails = [
+          errStatus || `HTTP_${res.status}`,
+          errReason ? `reason: ${errReason}` : null,
+          retryAfter ? `retryAfter: ${retryAfter}s` : null,
+          errMessage ? `msg: ${errMessage}` : null,
+        ].filter(Boolean).join(" | ");
+
+        lastCandidateError = `HTTP ${res.status} from ${model} (${errorDetails || "No details"})`;
+
         if (res.status === 400) {
-          const details = await res.json().catch(() => null);
-          if (details?.error?.details?.some((item: { reason?: string }) => item.reason === "API_KEY_INVALID")) {
+          if (errorBody?.error?.details?.some((item) => item?.reason === "API_KEY_INVALID")) {
             return failure(400, "stt_credentials", "The transcription service rejected its server credentials.");
           }
-          // If model rejected developer instruction or modality, try next candidate model
-          log(400, false, `Candidate ${model} rejected request: ${details?.error?.message || "Bad Request"}`);
+          log(400, false, `Candidate ${model} rejected request: ${errorDetails || "Bad Request"}`);
           continue;
         }
-        await res.body?.cancel();
+
         if (res.status === 404 || res.status === 503 || res.status === 429) {
-          log(res.status, false, `Candidate ${model} returned ${res.status}, failing over`);
+          log(res.status, false, `Candidate ${model} returned ${res.status}: ${errorDetails || "failing over"}`);
           continue;
         }
+
         if (res.status === 401 || res.status === 403) {
           return failure(res.status, "stt_credentials", "The transcription service rejected its server credentials.");
         }
-        log(res.status, false, `Candidate ${model} failed with ${res.status}, continuing to next model`);
+
+        log(res.status, false, `Candidate ${model} failed with ${res.status}: ${errorDetails}`);
         continue;
       }
 
@@ -285,12 +358,23 @@ export async function POST(req: NextRequest) {
       );
     } catch (err: unknown) {
       if (req.signal.aborted) return failure(499, "cancelled", "Recording cancelled.");
-      if (deadline.aborted) return failure(504, "timeout", "Transcription timed out.");
-      lastCandidateError = err instanceof Error ? err.message : "Network error";
-      log(502, false, `Candidate ${model} threw error: ${lastCandidateError}`);
+      if (overallDeadline.aborted) return failure(504, "timeout", "Transcription timed out.");
+      if (candidateDeadline.aborted) {
+        lastCandidateError = `Candidate ${model} timed out after ${CANDIDATE_TIMEOUT_MS}ms`;
+        log(504, false, `Candidate ${model} timed out after ${CANDIDATE_TIMEOUT_MS}ms, failing over to next candidate`);
+        continue;
+      }
+
+      const rawError = err instanceof Error ? err.message : "Network error";
+      const sanitizedError = sanitizeErrorMessage(rawError) || "Network error";
+      lastCandidateError = sanitizedError;
+      log(502, false, `Candidate ${model} threw error: ${sanitizedError}`);
       continue;
     }
   }
+
+  if (req.signal.aborted) return failure(499, "cancelled", "Recording cancelled.");
+  if (overallDeadline.aborted) return failure(504, "timeout", "Transcription timed out.");
 
   return failure(502, "stt_service_error", `The transcription service is temporarily unavailable. (${lastCandidateError || "All candidates failed"})`);
 }
